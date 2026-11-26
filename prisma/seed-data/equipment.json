@@ -1,0 +1,60 @@
+{
+  "_note": "ข้อมูลสมมติสำหรับโจทย์ทดสอบเท่านั้น ยี่ห้อและราคาไม่ใช่ของจริง",
+  "panels": [
+    {
+      "id": "P-550",
+      "brand": "SunPeak",
+      "model": "SP-550M",
+      "wp": 550,
+      "area_m2": 2.6,
+      "price_baht": 3000
+    },
+    {
+      "id": "P-580",
+      "brand": "SunPeak",
+      "model": "SP-580M",
+      "wp": 580,
+      "area_m2": 2.7,
+      "price_baht": 3200
+    },
+    {
+      "id": "P-630",
+      "brand": "BrightCell",
+      "model": "BC-630N",
+      "wp": 630,
+      "area_m2": 3.1,
+      "price_baht": 3500,
+      "default": true
+    }
+  ],
+  "inverters": [
+    {
+      "id": "I-20",
+      "brand": "VoltaGrid",
+      "model": "VG-20K",
+      "kw_ac": 20,
+      "price_baht": 42000
+    },
+    {
+      "id": "I-30",
+      "brand": "VoltaGrid",
+      "model": "VG-30K",
+      "kw_ac": 30,
+      "price_baht": 56000
+    },
+    {
+      "id": "I-40",
+      "brand": "PowerLink",
+      "model": "PL-40K",
+      "kw_ac": 40,
+      "price_baht": 70000
+    },
+    {
+      "id": "I-50",
+      "brand": "PowerLink",
+      "model": "PL-50K",
+      "kw_ac": 50,
+      "price_baht": 84000
+    }
+  ]
+}

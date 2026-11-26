@@ -1,0 +1,338 @@
+// =============================================================================
+//  Solar Proposal App — Prisma schema
+//  Database: SQLite (ไฟล์เดียว, เหมาะกับงานขายภาคสนาม / demo)
+//
+//  หลักการออกแบบ
+//  1) Setting  = เก็บค่าคงที่ทั้งหมดที่สูตรคำนวณใช้ (singleton row เดียวทั้งระบบ)
+//  2) Equipment = แผง (PANEL) และอินเวอร์เตอร์ (INVERTER) รวมเป็นตารางเดียว
+//                 แยกด้วย `category` + ฟิลด์เฉพาะชนิด (nullable)
+//  3) Project  = ข้อมูลลูกค้า/หน้างาน + ตัวเลือกอุปกรณ์ + "snapshot" ของผลคำนวณ
+//                 และใบเสนอราคา เพื่อให้เอกสารที่ออกไปแล้วไม่เปลี่ยนตามค่าที่แก้ทีหลัง
+//  4) MonthlyBill = บิลค่าไฟรายเดือนของโครงการ (unique ต่อ project + period)
+// =============================================================================
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+  runtime  = "nodejs"
+}
+
+datasource db {
+  provider = "sqlite"
+}
+
+// -----------------------------------------------------------------------------
+//  Enums
+// -----------------------------------------------------------------------------
+
+/// ประเภทอุปกรณ์ — กำหนดว่าฟิลด์สเปกใดมีความหมายกับรายการนั้น
+enum EquipmentCategory {
+  PANEL
+  INVERTER
+}
+
+/// สถานะโครงการตามลำดับงานขาย (sales pipeline)
+enum ProjectStatus {
+  DRAFT // สร้างโครงการแล้ว ยังไม่มีข้อมูลบิล
+  DATA_READY // กรอก/อัปโหลดบิลครบแล้ว
+  CALCULATED // คำนวณผลและเลือกขนาดระบบแล้ว
+  QUOTED // ออกใบเสนอราคาแล้ว
+  WON // ปิดการขายสำเร็จ
+  LOST // ไม่ปิดการขาย
+}
+
+/// รูปแบบสัญญาที่จะเสนอให้ลูกค้า (ใช้เลือกแพ็กเกจที่จะออกใบเสนอราคา)
+enum CommercialModel {
+  EPC // ลูกค้าซื้อขาด (Engineering, Procurement, Construction)
+  PPA // ลูกค้าไม่ลงทุน จ่ายค่าไฟตามหน่วย (Power Purchase Agreement)
+}
+
+/// วัสดุหลังคา — ใช้ประเมินพื้นที่ติดตั้งและวิธียึดแผง
+enum RoofType {
+  METAL_SHEET // เมทัลชีท
+  CLAY_TILE // กระเบื้องลอนคู่/ซีแพค
+  CONCRETE_FLAT // ดาดฟ้าคอนกรีต
+  GROUND_MOUNT // ติดตั้งบนดิน
+  OTHER
+}
+
+/// ที่มาของข้อมูลบิลค่าไฟ
+enum BillSource {
+  MANUAL // กรอกด้วยมือ
+  CSV_IMPORT // อัปโหลดไฟล์ CSV
+}
+
+// -----------------------------------------------------------------------------
+//  Setting — ค่าคงที่ของสูตรคำนวณ (singleton row, id = "default")
+// -----------------------------------------------------------------------------
+
+/// ค่าคงที่ทั้งระบบที่ฝ่ายขายแก้ไขได้ (หนึ่งแถวเท่านั้น)
+/// อ่าน/เขียนผ่าน `src/features/settings` ซึ่งบังคับ id = SETTINGS_ID
+///
+/// หมายเหตุ: คอลัมน์ที่เพิ่มภายหลัง (ชุดฟิลด์ของสูตรคำนวณ) มี @default กำกับ
+/// เพื่อให้ migration เพิ่มคอลัมน์บนฐานข้อมูลที่มีข้อมูลอยู่แล้วได้โดยไม่ต้องลบข้อมูล
+model Setting {
+  id String @id
+
+  // ── ข้อมูลบริษัท (หัวกระดาษใบเสนอราคา) ─────────────────────────────────
+  companyName    String
+  companyTaxId   String
+  companyAddress String
+  companyPhone   String
+  companyEmail   String
+
+  // ── ทรัพยากรแสงอาทิตย์และสมรรถนะระบบ ──────────────────────────────────
+  /// ชั่วโมงแดดเต็มที่เฉลี่ยต่อวัน (Peak Sun Hours) หน่วย ชม./วัน
+  peakSunHours Float
+  /// สัดส่วนพลังงานที่ผลิตได้จริงเทียบค่าทฤษฎี (Performance Ratio) เช่น 0.80 = สูญเสีย 20%
+  performanceRatio Float
+  /// อัตราเสื่อมสภาพของแผงต่อปี (% ของกำลังผลิต)
+  annualDegradationPct Float
+  /// จำนวนวันที่ระบบผลิตไฟได้ต่อปี ใช้คิดพลังงานปีแรก (Default 261 วัน)
+  productionDaysPerYear Int @default(261)
+  /// อายุโครงการ (ปี) ใช้คิดกระแสเงินสดสะสมและ NPV
+  systemLifetimeYears Int
+  /// ค่า Emission Factor ของไฟฟ้าไทย (kgCO2/kWh) ใช้คำนวณ Carbon Reduction
+  co2FactorKgPerKwh Float
+
+  // ── กติกาการออกแบบขนาดระบบ (สูตร sizing) ───────────────────────────────
+  /// จำนวนวันทำงานต่อปีของหน้างาน (Default 261 วัน)
+  workingDaysPerYear Int @default(261)
+  /// สัดส่วนการใช้ไฟที่เกิดในช่วงเวลาทำงาน เทียบการใช้ไฟทั้งเดือน (Default 0.85)
+  workingUsageRatio Float @default(0.85)
+  /// ชั่วโมงทำงานต่อวัน (Default 9 ชม.)
+  workingHoursPerDay Float @default(9)
+  /// สัดส่วนของชั่วโมงทำงานที่มีการใช้ไฟเต็มกำลัง (Default 0.8)
+  workingHourUtilization Float @default(0.8)
+  /// สัดส่วนภาระไฟที่ระบบโซลาร์จะชดเชย — ตัวคูณท้ายสูตร sizing (Default 0.8)
+  solarCoverageRatio Float @default(0.8)
+  /// ขนาดระบบขั้นต่ำที่ยอมเสนอขาย (kW, Default 30)
+  minSystemKw Float @default(30)
+  /// DC/AC Ratio เป้าหมายที่ใช้เลือกอินเวอร์เตอร์
+  dcAcRatioTarget Float
+  /// ขอบเขต DC/AC Ratio ที่ยอมรับได้ (ต่ำกว่า/สูงกว่า = เตือนผู้ขาย)
+  dcAcRatioMin Float
+  dcAcRatioMax Float
+  /// สัดส่วนพื้นที่หลังคาที่ใช้งานได้จริงหลังหักทางเดิน/ระยะร่น (%)
+  roofUsableAreaPct Float
+
+  // ── ค่าไฟ TOU และการประหยัด ────────────────────────────────────────────
+  /// ค่าไฟช่วง Peak (บาท/kWh, ก่อน Ft)
+  peakEnergyRateBahtPerKwh Float
+  /// ค่าไฟช่วง Off-Peak (บาท/kWh, ก่อน Ft)
+  offPeakEnergyRateBahtPerKwh Float
+  /// ค่า Ft (บาท/kWh) บวกเพิ่มทั้งช่วง Peak และ Off-Peak (Default 0.1623)
+  ftRateBahtPerKwh Float @default(0.1623)
+  /// ค่า Demand (บาท/kW/เดือน, Default 132.93)
+  demandChargeBahtPerKw Float @default(132.93)
+  /// สัดส่วนพลังงานที่ผลิตได้ซึ่งถูกใช้ในช่วง Peak เป็นเปอร์เซ็นต์ (Default 72)
+  peakUsageSharePct Float @default(72)
+  /// สัดส่วนของ kWp ที่ช่วยลด demand ได้จริง (Default 0.75)
+  demandOffsetRatio Float @default(0.75)
+  /// ราคารับซื้อไฟฟ้าส่วนเกิน (บาท/kWh)
+  exportRateBahtPerKwh Float
+  /// สัดส่วนไฟฟ้าที่ผลิตได้และใช้เองหน้างาน (%) ที่เหลือขายคืนการไฟฟ้า
+  selfConsumptionPct Float
+  /// อัตราเงินเฟ้อค่าไฟต่อปี (%) ใช้พยากรณ์กระแสเงินสด
+  electricityInflationPct Float
+  /// อัตราคิดลด (Discount Rate, %) สำหรับ NPV
+  discountRatePct Float
+
+  // ── ต้นทุนฝั่ง EPC ─────────────────────────────────────────────────────
+  /// ต้นทุนงาน EPC รวมต่อ Wp (แผง + อินเวอร์เตอร์ + BOS + ค่าแรง)
+  epcCostPerWp Float
+  /// Margin ที่บวกเพิ่มจากต้นทุน (%)
+  epcMarginPct Float
+  /// ระยะรับประกันแผง (ปี)
+  panelWarrantyYears Int
+  /// ระยะรับประกันอินเวอร์เตอร์ (ปี)
+  inverterWarrantyYears Int
+  /// ระยะรับประกันงานติดตั้ง (ปี)
+  workmanshipWarrantyYears Int
+
+  // ── เงื่อนไขฝั่ง PPA ───────────────────────────────────────────────────
+  /// ราคาขายไฟให้ลูกค้าแบบ PPA (บาท/kWh)
+  ppaRateBahtPerKwh Float
+  /// อัตราการปรับขึ้นราคา PPA ต่อปี (%)
+  ppaEscalationPct Float
+  /// อายุสัญญา PPA (ปี)
+  ppaTermYears Int
+  /// ส่วนลดที่ลูกค้าได้รับ เทียบกับเงินที่ประหยัดได้ (%) — Default 20
+  ppaDiscountPct Float @default(20)
+  /// อัตราการลดลงของค่า Demand ที่ประหยัดได้ต่อปี (%) — 0 = คงที่ทุกปี (Default 0)
+  demandSavingDegradationPct Float @default(0)
+
+  // ── เอกสารใบเสนอราคา ───────────────────────────────────────────────────
+  /// คำนำหน้าเลขที่ใบเสนอราคา เช่น QT-2026-0001
+  quotationPrefix String
+  /// อายุใบเสนอราคา (วัน) ใช้คำนวณวันหมดอายุ
+  quotationValidDays Int
+  /// ภาษีมูลค่าเพิ่ม (%)
+  vatPct Float
+  /// ภาษีหัก ณ ที่จ่าย (%) ที่ลูกค้านิติบุคคลหักไว้
+  withholdingTaxPct Float
+  /// ข้อความเงื่อนไขท้ายใบเสนอราคา (แก้ไขได้)
+  quotationTerms String
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// -----------------------------------------------------------------------------
+//  Equipment — แผงโซลาร์ + อินเวอร์เตอร์
+// -----------------------------------------------------------------------------
+
+/// รายการอุปกรณ์ที่ฝ่ายขายเลือกใช้ (CRUD ได้จากหน้า Equipment)
+/// ฟิลด์สเปกจะแยกตาม category: PANEL ใช้ wp/areaM2, INVERTER ใช้ kwAc/phases
+/// การบังคับ "ฟิลด์ไหนจำเป็นต่อชนิด" ทำที่ชั้น validation (Zod) ไม่ใช่ DB
+model Equipment {
+  id       String            @id @default(cuid())
+  /// รหัสอ้างอิงที่มนุษย์อ่านได้ เช่น P-630, I-30
+  code     String            @unique
+  category EquipmentCategory
+  brand    String
+  model    String
+
+  // ── สเปกแผงโซลาร์ ──────────────────────────────────────────────────────
+  /// กำลังผลิตสูงสุดต่อแผง (Watt-peak)
+  wp     Int?
+  /// พื้นที่ต่อแผง (ตร.ม.) ใช้คำนวณจำนวนแผงที่ติดบนหลังคาได้
+  areaM2 Float?
+
+  // ── สเปกอินเวอร์เตอร์ ──────────────────────────────────────────────────
+  /// กำลังไฟกระแสสลับ (kW AC)
+  kwAc   Float?
+  /// จำนวนเฟส (1 = เฟสเดียว, 3 = สามเฟส)
+  phases Int?
+
+  // ── ราคาและสถานะการใช้งาน ──────────────────────────────────────────────
+  /// ราคาต่อหน่วย (บาท) — เก็บเป็น Decimal เพื่อไม่ให้เกิด float error ตอนรวมยอด
+  priceBaht Decimal @default(0)
+
+  /// อุปกรณ์ตั้งต้นที่ฟอร์มสร้างโครงการเลือกให้อัตโนมัติ (ได้สูงสุด 1 รายการต่อ category)
+  isDefault Boolean @default(false)
+  /// ปิดใช้งานเพื่อซ่อนจากตัวเลือกโดยไม่ลบประวัติที่อ้างถึง
+  isActive  Boolean @default(true)
+
+  datasheetUrl String?
+  note         String?
+
+  panelProjects    Project[] @relation("ProjectPanel")
+  inverterProjects Project[] @relation("ProjectInverter")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([brand, model])
+  @@index([category, isActive])
+}
+
+// -----------------------------------------------------------------------------
+//  Project — โครงการของลูกค้า
+// -----------------------------------------------------------------------------
+
+/// โครงการขาย 1 ราย ตั้งแต่ข้อมูลลูกค้าจนถึงใบเสนอราคา
+/// ค่าที่เป็น "ผลลัพธ์" จะถูก snapshot ไว้ เพื่อให้ใบเสนอราคาที่ออกแล้วไม่เปลี่ยน
+/// เมื่อมีการแก้ Setting หรือราคาอุปกรณ์ภายหลัง
+model Project {
+  id String @id @default(cuid())
+  /// เลขที่โครงการ เช่น SP-2026-0001 (สร้างโดย service)
+  code String @unique
+
+  // ── ข้อมูลลูกค้า ───────────────────────────────────────────────────────
+  name            String // ชื่อโครงการ เช่น "โซลาร์โรงงาน ABC"
+  customerName    String
+  customerPhone   String?
+  customerEmail   String?
+  customerAddress String?
+
+  // ── ข้อมูลหน้างาน ──────────────────────────────────────────────────────
+  siteAddress         String?
+  province            String?
+  roofType            RoofType?
+  /// พื้นที่หลังคาที่วัดได้ (ตร.ม.) — ใช้ตรวจว่าจำนวนแผงที่เสนอติดตั้งได้จริง
+  availableRoofAreaM2 Float?
+
+  // ── สถานะและเงื่อนไขการขาย ─────────────────────────────────────────────
+  status          ProjectStatus   @default(DRAFT)
+  commercialModel CommercialModel @default(EPC)
+  notes           String?
+
+  // ── อุปกรณ์ที่เลือก (nullable = ยังไม่เลือก / ถูกลบภายหลัง) ─────────────
+  panelId   String?
+  panel     Equipment? @relation("ProjectPanel", fields: [panelId], references: [id], onDelete: SetNull)
+  inverterId String?
+  inverter   Equipment? @relation("ProjectInverter", fields: [inverterId], references: [id], onDelete: SetNull)
+  /// จำนวนอินเวอร์เตอร์ที่ใช้ (ระบบใหญ่ต้องขนานหลายตัว) — DC/AC คิดจาก kWAC × จำนวนนี้
+  inverterCount Int?
+
+  // ── ผลการออกแบบระบบ (หัวข้อที่ใช้แสดงในหน้าโครงการ) ─────────────────────
+  panelCount Int?
+  /// ขนาดระบบฝั่ง DC (kWp) = จำนวนแผง × Wp / 1000
+  systemKwp  Float?
+  /// DC/AC Ratio = kWp(DC) / kW(AC) ของอินเวอร์เตอร์
+  dcAcRatio  Float?
+
+  // ── ผลการคำนวณ (snapshot) ──────────────────────────────────────────────
+  calculatedAt            DateTime?
+  annualProductionKwh     Float?
+  annualSavingBaht        Decimal?
+  /// ระยะคืนทุนแบบไม่คิดมูลค่าเวลา (ปี)
+  paybackYears            Float?
+  co2ReductionTonsPerYear Float?
+  /// รายละเอียดผลคำนวณทั้งหมด (กระแสเงินสดรายปี, เปรียบเทียบ EPC/PPA ฯลฯ)
+  /// shape ดูใน docs/calculation-spec.md — เก็บเป็น JSON เพื่อไม่ต้องแก้ schema ทุกครั้งที่เพิ่มตัวเลข
+  calculationSnapshot     Json?
+
+  // ── ใบเสนอราคา (snapshot) ──────────────────────────────────────────────
+  quotationNo         String?   @unique
+  quotationIssuedAt   DateTime?
+  quotationValidUntil DateTime?
+  subtotalBaht        Decimal?
+  vatBaht             Decimal?
+  totalBaht           Decimal?
+  /// ตาราง BOQ ที่ freeze ไว้ตอนออกเอกสาร (รายการ/จำนวน/ราคาต่อหน่วย/รวม)
+  boqSnapshot         Json?
+
+  bills MonthlyBill[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status, updatedAt])
+  @@index([customerName])
+}
+
+// -----------------------------------------------------------------------------
+//  MonthlyBill — บิลค่าไฟรายเดือน
+// -----------------------------------------------------------------------------
+
+/// บิลค่าไฟ 1 เดือนของโครงการ (1 โครงการมีได้สูงสุด 1 แถวต่อเดือน)
+model MonthlyBill {
+  id        String  @id @default(cuid())
+  projectId String
+  project   Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  /// เดือนของบิล รูปแบบ YYYY-MM (เช่น 2026-01) — เรียงตามตัวอักษร = เรียงตามเวลา
+  period String
+
+  /// หน่วยไฟช่วง Peak (kWh)
+  peakKwh Float
+  /// หน่วยไฟช่วง Off-Peak (kWh)
+  offpeakKwh Float
+  /// หน่วยรวมตามบิล (kWh) — เก็บตามจริงเพราะบางบิลมีหน่วยอื่นปน ( Ft, ขั้นบันได )
+  totalKwh Float
+  /// ความต้องการไฟฟ้าสูงสุด (kW) ใช้ประเมินขนาดระบบที่เหมาะสม
+  demandKw Float?
+  /// ยอดเงินตามบิล (บาท) — null ได้เมื่อผู้ใช้กรอกเฉพาะหน่วยไฟ (ฟอร์มย่อ)
+  amountBaht Decimal?
+
+  source     BillSource @default(MANUAL)
+  importedAt DateTime?
+  note       String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([projectId, period])
+}
